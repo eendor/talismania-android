@@ -1,0 +1,13 @@
+work/*
+!work/talismania/
+work/talismania/*
+!work/talismania/extra_functions.json
+!work/talismania/text_hooks.json
+!work/talismania/skip_hooks.json
+out/
+game/
+*.apk
+*.idsig
+*.i64
+*.zip
+__pycache__/

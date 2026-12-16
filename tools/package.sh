@@ -56,8 +56,8 @@ im.crop(((w - s) // 2, (h - s) // 2, (w + s) // 2, (h + s) // 2)).resize((192, 1
 " "$icon" "$out/res/mipmap-xxxhdpi/ic_launcher.png"
 
 sed -e "s/org.zuma.deluxe.recomp/$pkg/" -e "s/android:label=\"Zuma Deluxe\"/android:label=\"$label\"/" \
-    -e 's/android:value="zuma"/android:value="game"/' -e 's/android:versionName="0.1.2"/android:versionName="1.0.0"/' \
-    -e 's/android:versionCode="3"/android:versionCode="1"/' \
+    -e 's/android:value="zuma"/android:value="game"/' -e "s/android:versionName=\"0.1.2\"/android:versionName=\"${VERSION_NAME:-1.0.1}\"/" \
+    -e "s/android:versionCode=\"3\"/android:versionCode=\"${VERSION_CODE:-2}\"/" \
     "$root/android/AndroidManifest.xml" > "$out/AndroidManifest.xml"
 
 "$BT/aapt2.exe" compile --dir "$out/res" -o "$out/res.zip"

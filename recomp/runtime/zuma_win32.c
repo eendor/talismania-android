@@ -402,7 +402,6 @@ RET(winmm, mixerSetControlDetails, MMSYSERR_NODRIVER, 3)
 // advapi32, ole32, oleaut32
 // ---------------------------------------------------------------------------
 RET(advapi32, RegOpenKeyA, ERROR_FILE_NOT_FOUND, 3)
-RET(advapi32, RegDeleteValueA, ERROR_FILE_NOT_FOUND, 2)
 RET(ole32, CoInitialize, 0, 1)
 WIN32_IMPORT(ole32, CoCreateInstance) {
     recomp_write32(ARG32(4), 0);

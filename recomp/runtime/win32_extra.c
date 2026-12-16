@@ -260,9 +260,6 @@ WIN32_IMPORT(kernel32, FormatMessageA) {
 // ---------------------------------------------------------------------------
 // advapi32: the registry is a flat file; enumeration reports no entries.
 // ---------------------------------------------------------------------------
-RESULT(advapi32, RegDeleteKeyA, ERROR_FILE_NOT_FOUND, 2)
-RESULT(advapi32, RegEnumKeyExA, 259u, 8)     // ERROR_NO_MORE_ITEMS
-RESULT(advapi32, RegEnumValueA, 259u, 8)
 
 // ---------------------------------------------------------------------------
 // shell32 / shlwapi / version / wininet

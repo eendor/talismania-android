@@ -61,7 +61,7 @@ WIN32_IMPORT(winmm, timeEndPeriod)   { return_stdcall(cpu, 0, 1); }
 // The game keeps its options there: GameSpeed, Difficulty, GlobalLOD,
 // ScrollSpeed, Maturity, the volumes and mute switches, and others.
 // Without the file, every launch started from the defaults.
-#define MAX_REG_VALUES 256
+#define MAX_REG_VALUES 2048
 #define HKEY_BASE      0x00070000u
 
 typedef struct {
@@ -69,19 +69,25 @@ typedef struct {
     char     name[128];
     uint32_t type;
     uint32_t size;
-    uint8_t  data[512];
+    uint8_t  data[1024];
 } RegValue;
 
 static RegValue g_reg[MAX_REG_VALUES];
 static uint32_t g_reg_count = 0;
 
-#define MAX_REG_KEYS 64
+#define MAX_REG_KEYS 256
 static char     g_reg_keys[MAX_REG_KEYS][256];
 static uint32_t g_reg_key_count = 0;
 
 static uint32_t reg_key_handle(const char *path) {
+    if (!path[0]) return 0;
     for (uint32_t i = 0; i < g_reg_key_count; ++i)
         if (strcasecmp(g_reg_keys[i], path) == 0) return HKEY_BASE | (i + 1);
+    for (uint32_t i = 0; i < g_reg_key_count; ++i)   // a deleted key's slot
+        if (!g_reg_keys[i][0]) {
+            snprintf(g_reg_keys[i], sizeof(g_reg_keys[0]), "%s", path);
+            return HKEY_BASE | (i + 1);
+        }
     if (g_reg_key_count >= MAX_REG_KEYS) return 0;
     snprintf(g_reg_keys[g_reg_key_count], sizeof(g_reg_keys[0]), "%s", path);
     return HKEY_BASE | ++g_reg_key_count;
@@ -94,6 +100,7 @@ static const char *reg_key_path(uint32_t handle) {
 }
 
 static int reg_key_exists(const char *path) {
+    if (!path[0]) return 0;
     for (uint32_t i = 0; i < g_reg_key_count; ++i)
         if (strcasecmp(g_reg_keys[i], path) == 0) return 1;
     return 0;
@@ -155,7 +162,7 @@ static void reg_load(void) {
     if (!reg_file(path, sizeof(path), "")) return;
     FILE *f = fopen(path, "re");
     if (!f) return;
-    char line[2048];
+    char line[4096];
     unsigned values = 0;
     if (!fgets(line, sizeof(line), f) || strncmp(line, "BRREG 1", 7) != 0) {
         fclose(f);
@@ -220,7 +227,7 @@ static void reg_save(void) {
     if (f) {
         fputs("BRREG 1\n", f);
         for (uint32_t i = 0; i < g_reg_key_count; ++i)
-            if (reg_storable(g_reg_keys[i])) fprintf(f, "K\t%s\n", g_reg_keys[i]);
+            if (g_reg_keys[i][0] && reg_storable(g_reg_keys[i])) fprintf(f, "K\t%s\n", g_reg_keys[i]);
         for (uint32_t i = 0; i < g_reg_count; ++i) {
             const RegValue *value = &g_reg[i];
             if (!reg_storable(value->key) || !reg_storable(value->name) ||
@@ -393,6 +400,142 @@ WIN32_IMPORT(advapi32, RegSetValueExW) { set_registry_value(cpu, true); }
 // (hKey, lpSubKey, lpData, lpcbData): the key's unnamed default value.
 WIN32_IMPORT(advapi32, RegQueryValueA) {
     return_stdcall(cpu, ERROR_FILE_NOT_FOUND, 4);
+}
+
+// The direct subkey of `key` that `path` lies under, or NULL. Writes its name.
+static bool reg_child_name(const char *key, const char *path, char *name, size_t size) {
+    size_t n = strlen(key);
+    if (!path[0] || strncasecmp(path, key, n) != 0 || path[n] != '\\' || !path[n + 1]) return false;
+    const char *child = path + n + 1;
+    size_t len = strcspn(child, "\\");
+    if (len >= size) return false;
+    memcpy(name, child, len);
+    name[len] = 0;
+    return true;
+}
+
+// The index-th distinct direct subkey of key, in creation order.
+static bool reg_subkey(const char *key, uint32_t index, char *name, size_t size) {
+    char seen[MAX_REG_KEYS][128];
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < g_reg_key_count && count < MAX_REG_KEYS; ++i) {
+        char child[128];
+        if (!reg_child_name(key, g_reg_keys[i], child, sizeof(child))) continue;
+        bool dup = false;
+        for (uint32_t j = 0; j < count && !dup; ++j) dup = !strcasecmp(seen[j], child);
+        if (dup) continue;
+        if (count == index) {
+            if (strlen(child) >= size) return false;
+            snprintf(name, size, "%s", child);
+            return true;
+        }
+        snprintf(seen[count++], sizeof(seen[0]), "%s", child);
+    }
+    return false;
+}
+
+// Copies a name to a guest buffer of *capacity characters. ERROR_MORE_DATA if
+// it does not fit with its terminator; *capacity becomes the length.
+static uint32_t reg_put_name(const char *name, uint32_t out, uint32_t capacity_ptr) {
+    uint32_t len = (uint32_t)strlen(name);
+    uint32_t capacity = capacity_ptr ? recomp_read32(capacity_ptr) : 0;
+    if (!out || capacity <= len) return 234u;
+    memcpy(recomp_ptr(out), name, len + 1);
+    recomp_write32(capacity_ptr, len);
+    return ERROR_SUCCESS;
+}
+
+// (hKey, dwIndex, lpName, lpcchName, lpReserved, lpClass, lpcchClass, lpftLastWriteTime)
+WIN32_IMPORT(advapi32, RegEnumKeyExA) {
+    reg_ensure_loaded();
+    const char *key = reg_key_path(ARG32(0));
+    char name[128];
+    if (!key || !reg_subkey(key, ARG32(1), name, sizeof(name))) {
+        return_stdcall(cpu, key ? 259u : ERROR_INVALID_HANDLE, 8);   // ERROR_NO_MORE_ITEMS
+        return;
+    }
+    uint32_t result = reg_put_name(name, ARG32(2), ARG32(3));
+    if (result == ERROR_SUCCESS) {
+        if (ARG32(5) && ARG32(6) && recomp_read32(ARG32(6))) recomp_write8(ARG32(5), 0);
+        if (ARG32(6)) recomp_write32(ARG32(6), 0);
+        if (ARG32(7)) { recomp_write32(ARG32(7), 0); recomp_write32(ARG32(7) + 4, 0); }
+    }
+    return_stdcall(cpu, result, 8);
+}
+
+// (hKey, dwIndex, lpName, cchName)
+WIN32_IMPORT(advapi32, RegEnumKeyA) {
+    reg_ensure_loaded();
+    const char *key = reg_key_path(ARG32(0));
+    char name[128];
+    if (!key || !reg_subkey(key, ARG32(1), name, sizeof(name))) {
+        return_stdcall(cpu, key ? 259u : ERROR_INVALID_HANDLE, 4);
+        return;
+    }
+    uint32_t len = (uint32_t)strlen(name);
+    if (!ARG32(2) || ARG32(3) <= len) { return_stdcall(cpu, 234u, 4); return; }
+    memcpy(recomp_ptr(ARG32(2)), name, len + 1);
+    return_stdcall(cpu, ERROR_SUCCESS, 4);
+}
+
+// (hKey, dwIndex, lpValueName, lpcchValueName, lpReserved, lpType, lpData, lpcbData)
+WIN32_IMPORT(advapi32, RegEnumValueA) {
+    reg_ensure_loaded();
+    const char *key = reg_key_path(ARG32(0));
+    const RegValue *value = NULL;
+    for (uint32_t i = 0, n = 0; key && i < g_reg_count; ++i)
+        if (!strcasecmp(g_reg[i].key, key) && n++ == ARG32(1)) { value = &g_reg[i]; break; }
+    if (!value) { return_stdcall(cpu, key ? 259u : ERROR_INVALID_HANDLE, 8); return; }
+    uint32_t result = reg_put_name(value->name, ARG32(2), ARG32(3));
+    if (result != ERROR_SUCCESS) { return_stdcall(cpu, result, 8); return; }
+    if (ARG32(5)) recomp_write32(ARG32(5), value->type);
+    if (ARG32(7)) {
+        uint32_t capacity = recomp_read32(ARG32(7));
+        recomp_write32(ARG32(7), value->size);
+        if (ARG32(6)) {
+            if (capacity < value->size) { return_stdcall(cpu, 234u, 8); return; }
+            memcpy(recomp_ptr(ARG32(6)), value->data, value->size);
+        }
+    }
+    return_stdcall(cpu, ERROR_SUCCESS, 8);
+}
+
+static void reg_remove_values(const char *key, const char *name) {
+    for (uint32_t i = 0; i < g_reg_count;) {
+        if (!strcasecmp(g_reg[i].key, key) && (!name || !strcasecmp(g_reg[i].name, name)))
+            g_reg[i] = g_reg[--g_reg_count];
+        else ++i;
+    }
+}
+
+// (hKey, lpSubKey): removes the key, its values and everything below it.
+WIN32_IMPORT(advapi32, RegDeleteKeyA) {
+    reg_ensure_loaded();
+    char path[512];
+    if (!ARG32(1) || !*(const char *)recomp_ptr(ARG32(1))) { return_stdcall(cpu, ERROR_INVALID_PARAMETER, 2); return; }
+    reg_full_path(ARG32(0), ARG32(1), path, sizeof(path));
+    size_t n = strlen(path);
+    bool found = false;
+    for (uint32_t i = 0; i < g_reg_key_count; ++i) {
+        const char *k = g_reg_keys[i];
+        if (!k[0] || strncasecmp(k, path, n) != 0 || (k[n] && k[n] != '\\')) continue;
+        reg_remove_values(k, NULL);
+        g_reg_keys[i][0] = 0;
+        found = true;
+    }
+    if (found) reg_save();
+    return_stdcall(cpu, found ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND, 2);
+}
+
+// (hKey, lpValueName)
+WIN32_IMPORT(advapi32, RegDeleteValueA) {
+    reg_ensure_loaded();
+    const char *key = reg_key_path(ARG32(0));
+    const char *name = ARG32(1) ? (const char *)recomp_ptr(ARG32(1)) : "";
+    if (!key || !reg_find(key, name)) { return_stdcall(cpu, ERROR_FILE_NOT_FOUND, 2); return; }
+    reg_remove_values(key, name);
+    reg_save();
+    return_stdcall(cpu, ERROR_SUCCESS, 2);
 }
 
 // ---------------------------------------------------------------------------

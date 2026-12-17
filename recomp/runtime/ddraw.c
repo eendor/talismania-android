@@ -169,7 +169,8 @@ static void gpu_takes_screen(void) {
         g_screen_texture_h = s->height;
     }
     uint32_t *argb = surface_argb(s);
-    for (uint32_t i = 0; i < s->width * s->height; ++i) argb[i] |= 0xFF000000u;
+    if (s->format.a || s->has_key)
+        for (uint32_t i = 0; i < s->width * s->height; ++i) argb[i] |= 0xFF000000u;
     zvk_texture_upload(g_screen_texture, argb);
     free(argb);
     ZvkVertex v[4];
@@ -180,14 +181,28 @@ static void gpu_takes_screen(void) {
 
 // Before the CPU touches a screen surface: fetch the GPU's picture.
 static void cpu_takes_screen(Surface *s) {
+    // The software frame remains in its exact source surface. Its private
+    // screen texture must still be the last writer, including across GDI
+    // draws, clears, resizes and repeat presents. Keep converted/keyed
+    // surfaces on the normal readback path.
+    if (g_gpu_owns_screen && s == g_screen &&
+        s->width == g_mode.width && s->height == g_mode.height &&
+        s->format.bits == g_mode.bits && !s->has_key && !s->format.a &&
+        zvk_last_writer_is(g_screen_texture))
+        g_gpu_owns_screen = false;
     if (g_gpu_owns_screen) {
         uint32_t *argb = malloc((size_t)g_mode.width * g_mode.height * 4u);
         zvk_readback(argb);
         uint32_t w = s->width < g_mode.width ? s->width : g_mode.width;
         uint32_t h = s->height < g_mode.height ? s->height : g_mode.height;
-        for (uint32_t y = 0; y < h; ++y)
-            for (uint32_t x = 0; x < w; ++x)
-                put_pixel(s, x, y, from_argb(&s->format, argb[y * g_mode.width + x]));
+        for (uint32_t y = 0; y < h; ++y) {
+            if (s->format.bits == 32) {
+                memcpy(row(s, y), argb + y * g_mode.width, (size_t)w * sizeof(*argb));
+            } else {
+                for (uint32_t x = 0; x < w; ++x)
+                    put_pixel(s, x, y, from_argb(&s->format, argb[y * g_mode.width + x]));
+            }
+        }
         free(argb);
         g_gpu_owns_screen = false;
     }
@@ -195,15 +210,8 @@ static void cpu_takes_screen(Surface *s) {
 }
 
 static void present(void) {
-#ifdef ZUMA_REVENGE
-    // The software renderer retains its back buffer after presentation.
-    bool cpu_frame = !g_gpu_owns_screen && g_screen;
-#endif
     gpu_takes_screen();
     zvk_present();
-#ifdef ZUMA_REVENGE
-    if (cpu_frame) g_gpu_owns_screen = false;
-#endif
 }
 
 static ZvkTexture *surface_texture(Surface *s) {

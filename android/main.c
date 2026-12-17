@@ -5,6 +5,10 @@
 #include <android/window.h>
 #include <android_native_app_glue.h>
 #include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <sys/sendfile.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -63,7 +67,9 @@ static void redirect_output(void) {
 }
 
 static void make_parents(char *path) {
-    for (char *p = path + 1; *p; ++p)
+    // android_main already created the app-private root. Only create
+    // directories named by the asset, not /data and all its ancestors.
+    for (char *p = path + strlen(g_data) + 1; *p; ++p)
         if (*p == '/') {
             *p = 0;
             mkdir(path, 0700);
@@ -71,16 +77,49 @@ static void make_parents(char *path) {
         }
 }
 
+// Large assets (especially Talismania.saf and the game EXE) are stored uncompressed in
+// the APK. Transfer precisely this asset's slice, not the surrounding ZIP.
+static bool copy_stored_asset(AAsset *in, const char *target, off64_t expected) {
+    off64_t pos = 0, left = 0;
+    int source = AAsset_openFileDescriptor64(in, &pos, &left);
+    if (source < 0) return false;
+    int out = -1;
+    if (pos >= 0 && left == expected && left <= INT64_MAX - pos)
+        out = open(target, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    while (out >= 0 && left > 0) {
+        size_t request = left > (8 << 20) ? (8u << 20) : (size_t)left;
+        ssize_t sent = sendfile64(out, source, &pos, request);
+        if (sent < 0 && errno == EINTR) continue;
+        if (sent <= 0) break;
+        left -= sent;
+    }
+    close(source);
+    return out >= 0 && close(out) == 0 && left == 0;
+}
+
 static bool copy_asset(const char *asset, const char *target) {
     AAsset *in = AAssetManager_open(g_assets, asset, AASSET_MODE_STREAMING);
     if (!in) return false;
+    const off64_t expected = AAsset_getLength64(in);
+    if (expected >= (1 << 20)) {
+        bool copied = copy_stored_asset(in, target, expected);
+        AAsset_close(in);
+        if (copied) return true;
+        // Compressed data, a restricted filesystem, or a short transfer:
+        // restart from byte zero on both sides, keeping the .partial protocol.
+        in = AAssetManager_open(g_assets, asset, AASSET_MODE_STREAMING);
+        if (!in) return false;
+    }
     FILE *out = fopen(target, "wb");
     char buffer[1 << 16];
-    int count;
+    int count = 0;
+    off64_t copied = 0;
     bool ok = out != NULL;
-    while (ok && (count = AAsset_read(in, buffer, sizeof(buffer))) > 0)
+    while (ok && (count = AAsset_read(in, buffer, sizeof(buffer))) > 0) {
         ok = fwrite(buffer, 1, (size_t)count, out) == (size_t)count;
-    if (out) ok = fclose(out) == 0 && ok && count == 0;
+        copied += count;
+    }
+    if (out) ok = fclose(out) == 0 && ok && count == 0 && copied == expected;
     AAsset_close(in);
     return ok;
 }

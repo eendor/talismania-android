@@ -36,6 +36,8 @@ void zvk_texture_destroy(ZvkTexture *texture);
 void zvk_draw(const ZvkState *state, const ZvkVertex *vertices, uint32_t count);
 void zvk_clear(const int32_t *rect, uint32_t argb);
 void zvk_readback(uint32_t *argb);            // logical width * height
+// True only if the latest write to the game target used this texture.
+bool zvk_last_writer_is(const ZvkTexture *texture);
 void zvk_present(void);
 // Slides the picture up by this fraction of its height (0 = none), e.g. so a
 // text box stays visible above the soft keyboard. Touches follow the pan.

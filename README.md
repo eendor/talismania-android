@@ -6,19 +6,19 @@ A standalone Android port of Talismania Deluxe, built by statically recompiling 
 
 | Game | Download | Package |
 | --- | --- | --- |
-| Talismania Deluxe | [TalismaniaDeluxe-arm.apk](https://github.com/eendor/talismania-android/releases/latest/download/TalismaniaDeluxe-arm.apk) | `org.popcap.talismania.recomp` |
+| Talismania Deluxe v1.0.2 | [Download APK](https://github.com/eendor/talismania-android/releases/download/v1.0.2/TalismaniaDeluxe-arm.apk) | `org.popcap.talismania.recomp` |
 
 Requires Android 8.0 or later with Vulkan 1.0 support. One APK contains both 64-bit (arm64-v8a) and 32-bit (armeabi-v7a) code. Open the downloaded APK on the phone and follow Android's installation prompts. This is a debug-signed build.
 
 **Already have an earlier copy?** Install the APK over the existing app and choose **Update**. Uninstalling removes local saves.
 
-[Release notes](https://github.com/eendor/talismania-android/releases/latest) · [SHA-256 checksums](https://github.com/eendor/talismania-android/releases/latest/download/SHA256SUMS.txt)
+[v1.0.2 release notes](https://github.com/eendor/talismania-android/releases/tag/v1.0.2) · [SHA-256 checksum](https://github.com/eendor/talismania-android/releases/download/v1.0.2/SHA256SUMS.txt)
 
 Touch works like the mouse: tap to click and drag to move; a second finger gives a right click. The on-screen keyboard opens by itself when the game asks for a player name. While the keyboard is open the picture slides up so the text box stays visible. No mouse pointer is drawn.
 
 ## Current status
 
-Tested on an arm64 phone with a Mali-G76 GPU: start-up, menus, name entry, gameplay, music and sound effects worked. The 32-bit (armeabi-v7a) build has not been tested on a device yet. The first launch copies the game data and can take longer than later launches. Progress is stored locally.
+Tested on an arm64 phone with a Mali-G76 GPU: start-up, menus, name entry, gameplay, music and sound effects worked. The 32-bit (armeabi-v7a) build has not been tested on a device yet. v1.0.2 smooths fullscreen scaling, removes redundant waits between drawing and presentation, and uses direct copying for large uncompressed first-launch files. The first launch still prepares game data and can take longer than later launches. Progress is stored locally.
 
 If the game closes unexpectedly, [report the issue](https://github.com/eendor/talismania-android/issues/new) with the app version, phone model, Android version and the last screen you saw.
 
@@ -26,11 +26,11 @@ If the game closes unexpectedly, [report the issue](https://github.com/eendor/ta
 
 The scripts run in Git Bash on Windows. You need Python 3.11 or newer, a JDK (set `JAVA_HOME`), Android SDK platform 35 with build tools 35.0.0 (set `ANDROID_HOME`) and NDK r28c (set `ANDROID_NDK_HOME`).
 
-Clone this repository, then extract [Talismania-build-inputs.zip](https://github.com/eendor/talismania-android/releases/latest/download/Talismania-build-inputs.zip) into the repository root. It supplies the game's data folder under `game/`, the unwrapped game executable and its IDA export under `work/talismania/`, so builds do not need IDA.
+Clone this repository, then extract [Talismania-build-inputs.zip](https://github.com/eendor/talismania-android/releases/download/v1.0.1/Talismania-build-inputs.zip) into the repository root. It supplies the game's data folder under `game/`, the unwrapped game executable and its IDA export under `work/talismania/`, so builds do not need IDA.
 
 ```bash
 python -m pip install capstone==5.0.9 pefile==2024.8.26 Pillow==11.3.0
-./build.sh
+VERSION_NAME=1.0.2 VERSION_CODE=3 ./build.sh
 ```
 
 `build.sh` translates the executable to C (`tools/prepare.sh`), compiles both ABIs in parallel (`tools/colab_build.sh`) and packages and signs `TalismaniaDeluxe-arm.apk` with the local Android debug keystore (`tools/package.sh`). A build signed with a different key cannot update a release installation in place.

@@ -1,6 +1,6 @@
-// Vulkan renderer. The game draws into one offscreen image scaled to the
-// display, which each present blits, letterboxed, into the swapchain. One
-// command buffer is in flight at a time; all entry points take g_lock.
+// Composite at the game's pixel grid, then scale the whole scene once with
+// a linear blit. One command buffer is in flight; the game can update while
+// the queued presentation completes.
 #define VK_USE_PLATFORM_ANDROID_KHR
 #include <stdatomic.h>
 #include "zvk.h"
@@ -52,7 +52,12 @@ static VkQueue g_queue;
 static VkCommandPool g_pool;
 static VkCommandBuffer g_cmd;
 static VkFence g_fence;
-static VkSemaphore g_acquired, g_rendered;
+static VkSemaphore g_acquired;
+// Presentation may still be using a signal after the submit fence fires.
+// Reuse it only after acquiring its particular swapchain image again.
+static VkSemaphore *g_rendered;
+static VkPipeline g_bound_pipeline;
+static VkDescriptorSet g_bound_set;
 static VkRenderPass g_pass;
 static VkFramebuffer g_framebuffer;
 static VkDescriptorSetLayout g_set_layout;
@@ -62,7 +67,8 @@ static VkSampler g_samplers[4];
 static VkShaderModule g_vs, g_fs;
 static struct { uint32_t key; VkPipeline pipeline; } g_pipelines[MAX_PIPELINES];
 static uint32_t g_pipeline_count;
-static Image g_target, g_logical;
+static Image g_target;
+static ZvkTexture *g_last_writer;
 static Buffer g_vertices, g_staging, g_readback;
 static ZvkTexture *g_white, *g_dead;
 static uint32_t g_width = 640, g_height = 480;
@@ -79,7 +85,6 @@ static VkFormat g_format = VK_FORMAT_B8G8R8A8_UNORM;
 static uint32_t g_swap_count;
 static VkExtent2D g_extent;
 static struct { int32_t x, y, w, h; } g_view = { 0, 0, 640, 480 };
-static uint32_t g_screen_w = 1920, g_screen_h = 1080;
 
 static uint32_t memory_type(uint32_t bits, VkMemoryPropertyFlags flags) {
     VkPhysicalDeviceMemoryProperties p;
@@ -185,10 +190,9 @@ static void flush(VkSemaphore wait, VkSemaphore signal) {
     CHECK(vkQueueSubmit(g_queue, 1, &submit, g_fence));
     g_recording = false;
     pending_frame = true;
-#ifdef ZUMA_REVENGE
-    if (signal) return;
-#endif
-    finish_frame();
+    // A readback, resize or buffer rollover needs completion now. A normal
+    // present does not: begin() waits before resetting the command buffer.
+    if (!signal) finish_frame();
 }
 
 static void finish_frame(void) {
@@ -226,6 +230,8 @@ static void begin_pass(void) {
         .framebuffer = g_framebuffer,
         .renderArea = { { 0, 0 }, { g_target.width, g_target.height } } };
     vkCmdBeginRenderPass(g_cmd, &info, VK_SUBPASS_CONTENTS_INLINE);
+    g_bound_pipeline = VK_NULL_HANDLE;
+    g_bound_set = VK_NULL_HANDLE;
     g_in_pass = true;
 }
 
@@ -284,22 +290,17 @@ static void upload_locked(ZvkTexture *t, const uint32_t *argb) {
 }
 
 static void target_create(void) {
-#ifdef ZUMA_REVENGE
-    // Sprite art is authored at the logical size. Scale once at presentation.
+    // Keep atlas boundaries and the original point/linear choices intact.
+    // Rendering point-filtered sprites directly into a high-density target
+    // permanently bakes uneven pixel steps into the output. Filtering the
+    // finished scene instead avoids both those steps and adjacent-cell bleed.
     uint32_t w = g_width, h = g_height;
-#else
-    // Rendered at the display's own resolution.
-    uint32_t w = g_screen_w > g_width ? g_screen_w : g_width;
-    uint32_t h = g_screen_h > g_height ? g_screen_h : g_height;
-#endif
     flush(VK_NULL_HANDLE, VK_NULL_HANDLE);
     if (g_framebuffer) vkDestroyFramebuffer(g_device, g_framebuffer, NULL);
     image_destroy(&g_target);
-    image_destroy(&g_logical);
+    g_last_writer = NULL;
     g_target = image_create(w, h, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
-    g_logical = image_create(g_width, g_height,
-                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
     VkFramebufferCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = g_pass,
         .attachmentCount = 1, .pAttachments = &g_target.view,
@@ -313,7 +314,6 @@ static void target_create(void) {
                          &black, 1, &range);
     barrier(g_target.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    barrier(g_logical.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
 }
 
 static void initialize(void) {
@@ -374,7 +374,6 @@ static void initialize(void) {
     CHECK(vkCreateFence(g_device, &fence, NULL, &g_fence));
     VkSemaphoreCreateInfo semaphore = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
     CHECK(vkCreateSemaphore(g_device, &semaphore, NULL, &g_acquired));
-    CHECK(vkCreateSemaphore(g_device, &semaphore, NULL, &g_rendered));
 
     VkAttachmentDescription attachment = {
         .format = g_format, .samples = VK_SAMPLE_COUNT_1_BIT,
@@ -539,6 +538,7 @@ void zvk_texture_upload(ZvkTexture *texture, const uint32_t *argb) {
 void zvk_texture_destroy(ZvkTexture *texture) {
     if (!texture) return;
     pthread_mutex_lock(&g_lock);
+    if (g_last_writer == texture) g_last_writer = NULL;
     texture->next_dead = g_dead;   // freed once the GPU is idle
     g_dead = texture;
     pthread_mutex_unlock(&g_lock);
@@ -556,18 +556,30 @@ void zvk_draw(const ZvkState *state, const ZvkVertex *vertices, uint32_t count) 
     VkDeviceSize offset = g_vertices.used;
     memcpy(g_vertices.map + offset, vertices, size);
     g_vertices.used += size;
-    VkViewport viewport = { 0, 0, (float)g_target.width, (float)g_target.height, 0, 1 };
-    VkRect2D scissor = { { 0, 0 }, { g_target.width, g_target.height } };
-    float scale[2] = { 2.0f / (float)g_width, 2.0f / (float)g_height };
-    vkCmdBindPipeline(g_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-    vkCmdSetViewport(g_cmd, 0, 1, &viewport);
-    vkCmdSetScissor(g_cmd, 0, 1, &scissor);
-    vkCmdPushConstants(g_cmd, g_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 8, scale);
-    vkCmdBindDescriptorSets(g_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_layout, 0, 1,
-                            &texture->sets[(state->linear ? 1 : 0) | (state->wrap ? 2 : 0)],
-                            0, NULL);
-    vkCmdBindVertexBuffers(g_cmd, 0, 1, &g_vertices.buffer, &offset);
-    vkCmdDraw(g_cmd, count, 1, 0, 0);
+    // Every pipeline shares the same layout, dynamic state and vertex arena.
+    // Record pass-wide state once, even for hundreds of tiny sprite draws.
+    if (!g_bound_pipeline) {
+        VkViewport viewport = { 0, 0, (float)g_target.width, (float)g_target.height, 0, 1 };
+        VkRect2D scissor = { { 0, 0 }, { g_target.width, g_target.height } };
+        float scale[2] = { 2.0f / (float)g_width, 2.0f / (float)g_height };
+        VkDeviceSize base = 0;
+        vkCmdSetViewport(g_cmd, 0, 1, &viewport);
+        vkCmdSetScissor(g_cmd, 0, 1, &scissor);
+        vkCmdPushConstants(g_cmd, g_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 8, scale);
+        vkCmdBindVertexBuffers(g_cmd, 0, 1, &g_vertices.buffer, &base);
+    }
+    if (g_bound_pipeline != pipeline) {
+        vkCmdBindPipeline(g_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        g_bound_pipeline = pipeline;
+    }
+    VkDescriptorSet set = texture->sets[(state->linear ? 1 : 0) | (state->wrap ? 2 : 0)];
+    if (g_bound_set != set) {
+        vkCmdBindDescriptorSets(g_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_layout,
+                                0, 1, &set, 0, NULL);
+        g_bound_set = set;
+    }
+    vkCmdDraw(g_cmd, count, 1, (uint32_t)(offset / sizeof(ZvkVertex)), 0);
+    g_last_writer = texture;
     ++g_draws;
     pthread_mutex_unlock(&g_lock);
 }
@@ -599,6 +611,7 @@ void zvk_clear(const int32_t *rect, uint32_t argb) {
         if (area.rect.offset.y + area.rect.extent.height > g_target.height)
             area.rect.extent.height = g_target.height - area.rect.offset.y;
         vkCmdClearAttachments(g_cmd, 1, &clear, 1, &area);
+        g_last_writer = NULL;
     }
     pthread_mutex_unlock(&g_lock);
 }
@@ -614,6 +627,13 @@ static void blit(VkImage from, int32_t fw, int32_t fh, VkImage to, VkImageLayout
                    1, &region, VK_FILTER_LINEAR);
 }
 
+bool zvk_last_writer_is(const ZvkTexture *texture) {
+    pthread_mutex_lock(&g_lock);
+    bool same = texture && g_last_writer == texture;
+    pthread_mutex_unlock(&g_lock);
+    return same;
+}
+
 void zvk_readback(uint32_t *argb) {
     pthread_mutex_lock(&g_lock);
     ++g_readbacks;
@@ -623,13 +643,12 @@ void zvk_readback(uint32_t *argb) {
     end_pass();
     barrier(g_target.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    blit(g_target.image, g_target.width, g_target.height, g_logical.image,
-         VK_IMAGE_LAYOUT_GENERAL, 0, 0, g_width, g_height);
-    barrier(g_logical.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+    // The target is now already at logical resolution: no intermediate
+    // image, resampling pass, or extra transfer barrier is needed.
     VkBufferImageCopy copy = {
         .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
         .imageExtent = { g_width, g_height, 1 } };
-    vkCmdCopyImageToBuffer(g_cmd, g_logical.image, VK_IMAGE_LAYOUT_GENERAL,
+    vkCmdCopyImageToBuffer(g_cmd, g_target.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                            g_readback.buffer, 1, &copy);
     barrier(g_target.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
@@ -639,6 +658,12 @@ void zvk_readback(uint32_t *argb) {
 }
 
 static void swapchain_destroy(void) {
+    if (g_rendered) {
+        for (uint32_t i = 0; i < g_swap_count; ++i)
+            if (g_rendered[i]) vkDestroySemaphore(g_device, g_rendered[i], NULL);
+        free(g_rendered);
+        g_rendered = NULL;
+    }
     free(g_swap_images);
     g_swap_images = NULL;
     g_swap_count = 0;
@@ -713,6 +738,17 @@ static bool swapchain_create(void) {
         swapchain_destroy();
         return false;
     }
+    g_rendered = calloc(g_swap_count, sizeof(*g_rendered));
+    if (!g_rendered) { swapchain_destroy(); return false; }
+    VkSemaphoreCreateInfo sem = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+    for (uint32_t i = 0; i < g_swap_count; ++i) {
+        VkSemaphore created = VK_NULL_HANDLE;
+        if (vkCreateSemaphore(g_device, &sem, NULL, &created) != VK_SUCCESS) {
+            swapchain_destroy();
+            return false;
+        }
+        g_rendered[i] = created;
+    }
     g_extent = extent;
     LOG("swapchain %ux%u, game %ux%u", extent.width, extent.height, g_width, g_height);
     return true;
@@ -738,10 +774,6 @@ void zvk_set_window(ANativeWindow *window) {
         surface_destroy();
     }
     g_window = window;
-    if (window) {
-        g_screen_w = (uint32_t)ANativeWindow_getWidth(window);
-        g_screen_h = (uint32_t)ANativeWindow_getHeight(window);
-    }
     pthread_mutex_unlock(&g_lock);
 }
 
@@ -764,27 +796,35 @@ void zvk_present(void) {
     pthread_mutex_lock(&g_lock);
     initialize();
     report();
-#ifdef ZUMA_REVENGE
+    // Submit the scene and its final blit together, not as two host waits.
+    // Also covers repeat presents where there hasn't been a draw since last use.
     finish_frame();
     end_pass();
-#else
-    flush(VK_NULL_HANDLE, VK_NULL_HANDLE);
-#endif
     if (!g_swapchain && !swapchain_create()) {
+        flush(VK_NULL_HANDLE, VK_NULL_HANDLE);
         pthread_mutex_unlock(&g_lock);
         usleep(16000);   // backgrounded: keep the game loop from spinning
         return;
     }
     uint32_t index = 0;
-    VkResult result = vkAcquireNextImageKHR(g_device, g_swapchain, UINT64_MAX, g_acquired,
+    // TERM_WINDOW also takes g_lock. Do not leave it blocked indefinitely
+    // when a backgrounded or rotating surface stops returning images.
+    VkResult result = vkAcquireNextImageKHR(g_device, g_swapchain, 50000000ULL, g_acquired,
                                             VK_NULL_HANDLE, &index);
+    if (result == VK_TIMEOUT || result == VK_NOT_READY) {
+        flush(VK_NULL_HANDLE, VK_NULL_HANDLE);
+        pthread_mutex_unlock(&g_lock);
+        return;
+    }
     if ((result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) || index >= g_swap_count) {
+        flush(VK_NULL_HANDLE, VK_NULL_HANDLE);
         vkDeviceWaitIdle(g_device);
         swapchain_destroy();
         if (result == VK_ERROR_SURFACE_LOST_KHR) surface_destroy();
         pthread_mutex_unlock(&g_lock);
         return;
     }
+    bool suboptimal = result == VK_SUBOPTIMAL_KHR;
     begin();
     letterbox();
     VkImage image = g_swap_images[index];
@@ -801,6 +841,7 @@ void zvk_present(void) {
         VkClearColorValue black = { .float32 = { 0, 0, 0, 1 } };
         VkImageSubresourceRange range = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
         vkCmdClearColorImage(g_cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
+        barrier(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         int32_t cut = -g_view.y;
         int32_t src_cut = (int32_t)((int64_t)cut * (int64_t)g_target.height / g_view.h);
         VkImageBlit region = {
@@ -814,13 +855,20 @@ void zvk_present(void) {
     barrier(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     barrier(g_target.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    flush(g_acquired, g_rendered);
+    flush(g_acquired, g_rendered[index]);
     VkPresentInfoKHR present = {
         .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1,
-        .pWaitSemaphores = &g_rendered, .swapchainCount = 1,
+        .pWaitSemaphores = &g_rendered[index], .swapchainCount = 1,
         .pSwapchains = &g_swapchain, .pImageIndices = &index };
     result = vkQueuePresentKHR(g_queue, &present);
-    if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_ERROR_SURFACE_LOST_KHR) {
+    // Some Android drivers keep returning SUBOPTIMAL for a supported
+    // transform. Do not tear down a valid chain every frame in that case.
+    suboptimal |= result == VK_SUBOPTIMAL_KHR;
+    bool resized = suboptimal && g_window &&
+        (ANativeWindow_getWidth(g_window) != (int32_t)g_extent.width ||
+         ANativeWindow_getHeight(g_window) != (int32_t)g_extent.height);
+    if ((result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) || resized) {
+        finish_frame();
         vkDeviceWaitIdle(g_device);
         surface_destroy();
     }
